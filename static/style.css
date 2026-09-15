@@ -527,6 +527,21 @@ body {
 .btn-try-again:hover { box-shadow: 0 4px 16px rgba(0,122,255,0.35); }
 .btn-try-again:active { transform: scale(0.97); }
 
+/* Secondary action: hand the user back to the TQC checklist item they launched
+   this quiz from. Muted so it does not compete with "Try Again". */
+.btn-back {
+  background: var(--fill, #F2F2F7);
+  color: var(--label, #1C1C1E);
+  font-size: 1rem;
+  font-weight: 600;
+  padding: 14px 36px;
+  border-radius: var(--radius-pill);
+  border: none;
+  box-shadow: none;
+}
+.btn-back:hover { background: var(--blue-bg, #EBF5FF); }
+.btn-back:active { transform: scale(0.97); }
+
 /* ── Animations ───────────────────────────────────────────────────────── */
 @keyframes fadeInUp {
   from { opacity: 0; transform: translateY(12px); }

@@ -26,6 +26,7 @@ const T = {
     errorLoad: '⚠️ Failed to load questions.',
     retry: 'Retry',
     tryAgain: 'Try Again',
+    backToTqc: 'Back to TQC',
     catLabel: 'BYD Tech',
     multiHint: '(Select all that apply)',
     multiTag: 'MULTI',
@@ -50,6 +51,7 @@ const T = {
     errorLoad: '⚠️ Error al cargar las preguntas.',
     retry: 'Reintentar',
     tryAgain: 'Intentar de nuevo',
+    backToTqc: 'Volver a TQC',
     catLabel: 'Tecnologia BYD',
     multiHint: '(Selecciona todas las correctas)',
     multiTag: 'MULTI',
@@ -242,6 +244,9 @@ function renderResult() {
   document.title = t('title');
   document.getElementById('title').textContent = t('title');
   document.getElementById('subtitle').textContent = t('subtitle');
+  // Rendered only when TQC supplied a ?return= URL.
+  var backBtn = document.getElementById('backBtn');
+  if (backBtn) backBtn.textContent = t('backToTqc');
 
   var correct = lastResult.correct;
   var total = lastResult.total;
@@ -473,6 +478,19 @@ async function checkAnswers() {
 // "Try Again" returns to start screen
 function tryAgain() {
   renderStartScreen();
+}
+
+// "Back to TQC" returns to the checklist item this quiz was launched from.
+// The URL is validated server-side against a host allowlist (see app.py), so
+// this never navigates somewhere the launcher did not supply.
+function goBackToLauncher() {
+  var btn = document.getElementById('backBtn');
+  var url = btn && btn.getAttribute('data-return');
+  if (!url) return;
+  // TQC opens this page in a new tab, so closing it is the tidiest return. Only
+  // script-opened windows may be closed, so fall back to navigating this tab.
+  window.close();
+  setTimeout(function () { window.location.href = url; }, 150);
 }
 
 // =========================================================================

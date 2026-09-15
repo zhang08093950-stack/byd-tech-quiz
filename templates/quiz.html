@@ -24,7 +24,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap">
 
-  <link rel="stylesheet" href="/static/style.css?v=3">
+  <link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body>
 
@@ -82,11 +82,16 @@
     <div class="result-review" id="resultReview"></div>
     <div class="submit-row">
       <button class="btn btn-try-again" onclick="tryAgain()" id="tryAgainBtn">Try Again</button>
+      {# Shown only when TQC launched this quiz with a validated ?return= URL. #}
+      {% if return_url %}
+      <button class="btn btn-back" onclick="goBackToLauncher()" id="backBtn"
+              data-return="{{ return_url }}">Back to TQC</button>
+      {% endif %}
     </div>
   </div>
 
 </div>
 
-<script src="/static/quiz.js?v=3"></script>
+<script src="/static/quiz.js?v=4"></script>
 </body>
 </html>
