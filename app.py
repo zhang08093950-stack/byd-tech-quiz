@@ -5,10 +5,10 @@ Uses Turso (hosted SQLite) — shared database for Render and local.
 Supports ?lang=en | ?lang=es parameter (default: en).
 """
 
-import random, os, json, logging
+import random, os, json, logging, time, ipaddress
 from datetime import datetime, timezone
 import requests
-from flask import Flask, render_template, jsonify, request, g
+from flask import Flask, render_template, jsonify, request, g, has_request_context
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -115,6 +115,102 @@ def _turso_batch(statements):
     resp = session.post(TURSO_URL, json=body, timeout=30)
     resp.raise_for_status()
     return resp.json()
+
+
+# ── Client IP + region lookup ──
+#
+# Every submission records where it came from so the history can be broken
+# down by region. The IP is read from the proxy headers (Cloudflare in front
+# of Render), never from the request body, and is resolved to a human-readable
+# country/region/city with a free geolocation lookup. Both steps are strictly
+# best-effort: if anything fails the quiz still saves the answers.
+
+_GEO_CACHE = {}                 # ip -> (epoch_seconds, {"country","region","city"})
+_GEO_TTL = 24 * 3600            # cache a resolved IP for a day
+_GEO_TIMEOUT = 3                # seconds; keep the submit path snappy
+_GEO_URL = "https://ipwho.is/{ip}"   # free, HTTPS, no API key
+
+_LOCATION_COLUMNS = ("ip_address", "ip_country", "ip_region", "ip_city")
+
+
+def _client_ip():
+    """Return the best-effort client IP for the current request.
+
+    Cloudflare sets CF-Connecting-IP; Render terminates TLS and appends the
+    client to X-Forwarded-For. Headers are only trusted for these known proxy
+    hops (the origin is not reachable directly).
+    """
+    for header in ("CF-Connecting-IP", "True-Client-IP", "X-Real-IP"):
+        value = request.headers.get(header)
+        if value:
+            return value.split(",")[0].strip()
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return (request.remote_addr or "").strip()
+
+
+def _is_public_ip(ip):
+    """True only for routable addresses (skips dev/local/private ranges)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return not (addr.is_private or addr.is_loopback or addr.is_reserved
+                or addr.is_link_local or addr.is_multicast or addr.is_unspecified)
+
+
+def _geo_for_ip(ip):
+    """Resolve an IP to {"country", "region", "city"}. Never raises."""
+    blank = {"country": "", "region": "", "city": ""}
+    if not ip or not _is_public_ip(ip):
+        return blank
+
+    cached = _GEO_CACHE.get(ip)
+    if cached and (time.time() - cached[0]) < _GEO_TTL:
+        return cached[1]
+
+    info = dict(blank)
+    try:
+        # Plain requests.get on purpose: the Turso session carries an
+        # Authorization header that must never be sent to a third party.
+        resp = requests.get(_GEO_URL.format(ip=ip), timeout=_GEO_TIMEOUT)
+        data = resp.json()
+        if data.get("success") is not False:
+            info = {
+                "country": data.get("country") or "",
+                "region": data.get("region") or "",
+                "city": data.get("city") or "",
+            }
+    except Exception as exc:  # network hiccup, rate limit, malformed JSON...
+        logger.warning(f"Geo lookup failed for {ip}: {exc}")
+        # Cloudflare may already know the country even if the API is down.
+        if has_request_context():
+            cc = (request.headers.get("CF-IPCountry") or "").strip()
+            if cc and cc != "XX":
+                info["country"] = cc
+
+    _GEO_CACHE[ip] = (time.time(), info)
+    return info
+
+
+def _ensure_schema():
+    """Add the IP/location columns to an existing history table.
+
+    Idempotent: a database that already has the columns reports a
+    'duplicate column' error, which is expected and ignored. Failure is
+    non-fatal — the quiz keeps working, it just will not record locations
+    until the migration succeeds.
+    """
+    for column in _LOCATION_COLUMNS:
+        try:
+            _turso_execute(
+                f"ALTER TABLE tech__quiz_history ADD COLUMN {column} TEXT"
+            )
+        except Exception as exc:
+            message = str(exc).lower()
+            if "duplicate column" not in message and "already exists" not in message:
+                logger.warning(f"Schema migration for {column} failed: {exc}")
 
 
 # ── Question building ──
@@ -275,13 +371,16 @@ def api_submit():
 
     try:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        ip = _client_ip()
+        geo = _geo_for_ip(ip)
         batch = []
         for a in answers:
             batch.append((
                 """INSERT INTO tech__quiz_history
                    (session_id, question_type, question_en, question_es, options,
-                    correct_index, chosen_index, is_correct, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    correct_index, chosen_index, is_correct, created_at,
+                    ip_address, ip_country, ip_region, ip_city)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     session_id,
                     a.get("category", ""),
@@ -292,6 +391,10 @@ def api_submit():
                     a.get("chosen_index"),
                     1 if a.get("is_correct") else 0,
                     now,
+                    ip,
+                    geo["country"],
+                    geo["region"],
+                    geo["city"],
                 ],
             ))
         _turso_batch(batch)
@@ -308,11 +411,14 @@ def api_history():
     """Return recent quiz sessions with stats."""
     limit = request.args.get("limit", 10, type=int)
     try:
-        # Single query: join session summary with all details
+        # Single query: join session summary with all details.
+        # ip_country/ip_region/ip_city are surfaced here; the raw ip_address is
+        # deliberately NOT returned because this endpoint is unauthenticated.
         rows = _turso_execute(
             """SELECT h.id, h.session_id, h.question_type, h.question_en,
                       h.question_es, h.options, h.correct_index,
-                      h.chosen_index, h.is_correct, h.created_at
+                      h.chosen_index, h.is_correct, h.created_at,
+                      h.ip_country, h.ip_region, h.ip_city
                FROM tech__quiz_history h
                JOIN (
                    SELECT session_id, MAX(created_at) as max_time
@@ -333,6 +439,9 @@ def api_history():
                 sessions_map[sid] = {
                     "session_id": sid,
                     "time": row["created_at"],
+                    "ip_country": row.get("ip_country") or "",
+                    "ip_region": row.get("ip_region") or "",
+                    "ip_city": row.get("ip_city") or "",
                     "questions": [],
                 }
             sessions_map[sid]["questions"].append({
@@ -356,6 +465,15 @@ def api_history():
     except Exception as e:
         logger.error(f"History error: {e}")
         return jsonify({"history": []})
+
+
+# Apply the IP/location migration once per process at startup. Turso is a
+# remote database, so this also covers deployments where the table was
+# created before the columns existed.
+try:
+    _ensure_schema()
+except Exception as _exc:  # never block boot on a migration problem
+    logger.warning(f"Startup schema check skipped: {_exc}")
 
 
 if __name__ == "__main__":
