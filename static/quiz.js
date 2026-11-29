@@ -32,6 +32,8 @@ const T = {
     multiTag: 'MULTI',
     yourAnswer: 'Your answer',
     correctAnswer: 'Correct answer',
+    saved: 'Results saved.',
+    saveFailed: 'Results could not be confirmed saved. Keep this page open and contact the administrator.',
   },
   es: {
     title: '⚙️ Cuestionario Tecnico BYD',
@@ -57,6 +59,8 @@ const T = {
     multiTag: 'MULTI',
     yourAnswer: 'Tu respuesta',
     correctAnswer: 'Respuesta correcta',
+    saved: 'Resultados guardados.',
+    saveFailed: 'No se pudo confirmar el guardado. Mantén esta página abierta y contacta al administrador.',
   }
 };
 
@@ -100,27 +104,43 @@ function resetState() {
 // API
 // =========================================================================
 async function fetchQuestions() {
-  var resp = await fetch('/api/questions');
+  var resp = await fetch(quizApi('questions'), window.TQC_QUIZ_API_PREFIX ? {method:'POST'} : {});
   if (!resp.ok) throw new Error('API error');
   var data = await resp.json();
   if (data.error) throw new Error(data.error);
+  if (data.attempt_id) sessionId = data.attempt_id;
   return data.questions;
 }
 
 async function submitAnswers(answers) {
+  if (window.TQC_QUIZ_API_PREFIX) window.tqcQuizRetry = async function () {
+    var saved = await submitAnswers(answers);
+    if (lastResult) { lastResult.saved = saved; renderResult(); }
+    return saved;
+  };
   try {
-    var resp = await fetch('/api/submit', {
+    var resp = await fetch(quizApi('submit'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sessionId, answers: answers }),
     });
     var data = await resp.json();
-    if (!data.ok) {
+    if (!resp.ok || !data.ok) {
       console.error('Submit rejected:', data.error);
+      if (window.tqcQuizSaveFailed) window.tqcQuizSaveFailed();
+      return false;
     }
+    if (window.tqcQuizSaved) window.tqcQuizSaved(data);
+    return true;
   } catch (err) {
     console.error('Submit failed:', err);
+    if (window.tqcQuizSaveFailed) window.tqcQuizSaveFailed();
+    return false;
   }
+}
+
+function quizApi(name) {
+  return window.TQC_QUIZ_API_PREFIX ? window.TQC_QUIZ_API_PREFIX+name+window.location.search : '/api/'+name;
 }
 
 // =========================================================================
@@ -149,6 +169,7 @@ function getCurrentScreen() {
 // =========================================================================
 function renderStartScreen() {
   document.getElementById('langBtn').textContent = lang === 'en' ? 'ES' : 'EN';
+  document.getElementById('startBtn').textContent = t('startBtn');
   document.title = t('title');
   document.getElementById('title').textContent = t('title');
   document.getElementById('subtitle').textContent = t('subtitle');
@@ -310,6 +331,14 @@ function renderResult() {
   });
 
   showScreen('result');
+  var saveStatus = document.getElementById('quizSaveStatus');
+  if (!saveStatus) {
+    saveStatus = document.createElement('p');
+    saveStatus.id = 'quizSaveStatus';
+    saveStatus.setAttribute('role', 'status');
+    document.getElementById('resultScreen').appendChild(saveStatus);
+  }
+  saveStatus.textContent = t(lastResult.saved ? 'saved' : 'saveFailed');
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
@@ -357,6 +386,21 @@ function showError(msg) {
 // Called when user clicks "Check Answers"
 async function checkAnswers() {
   if (answered) return;
+  // Check every answer before disabling inputs or showing correct answers.
+  var missing = questions.some(function(q, i) {
+    return !document.querySelector('input[name="q' + i + '"]:checked');
+  });
+  if (missing) {
+    var warning = document.getElementById('quizAnswerWarning');
+    if (!warning) {
+      warning = document.createElement('p');
+      warning.id = 'quizAnswerWarning';
+      warning.setAttribute('role', 'alert');
+      document.getElementById('questionsContainer').appendChild(warning);
+    }
+    warning.textContent = t('unanswered');
+    return;
+  }
   answered = true;
   document.getElementById('submitBtn').disabled = true;
 
@@ -451,6 +495,7 @@ async function checkAnswers() {
       options: optionsCombined,
       correct_index: q.correct_index,
       chosen_index: chosenIndexes.length > 0 ? chosenIndexes[0] : null,
+      chosen_indexes: chosenIndexes,
       is_correct: isCorrect,
     });
   });
@@ -470,7 +515,7 @@ async function checkAnswers() {
 
   lastResult = { correct: correct, total: total, pct: pct, allAnswered: allAnswered, correctIndexesByQ: correctIndexesByQ, chosenByQ: chosenByQ };
 
-  await submitAnswers(answers);
+  lastResult.saved = await submitAnswers(answers);
 
   renderResult();
 }
@@ -484,6 +529,7 @@ function tryAgain() {
 // The URL is validated server-side against a host allowlist (see app.py), so
 // this never navigates somewhere the launcher did not supply.
 function goBackToLauncher() {
+  if (window.TQC_QUIZ_API_PREFIX) { window.location.href = document.getElementById('backBtn').dataset.return; return; }
   var btn = document.getElementById('backBtn');
   var url = btn && btn.getAttribute('data-return');
   if (!url) return;
